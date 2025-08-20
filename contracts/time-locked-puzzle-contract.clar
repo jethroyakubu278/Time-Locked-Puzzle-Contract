@@ -1,0 +1,287 @@
+(define-constant contract-owner tx-sender)
+
+(define-constant err-owner-only (err u100))
+(define-constant err-puzzle-not-found (err u101))
+(define-constant err-puzzle-already-solved (err u102))
+(define-constant err-puzzle-locked (err u103))
+(define-constant err-incorrect-solution (err u104))
+(define-constant err-insufficient-reward (err u105))
+(define-constant err-unauthorized (err u106))
+(define-constant err-puzzle-expired (err u107))
+(define-constant err-puzzle-not-expired (err u108))
+(define-constant err-invalid-timelock (err u109))
+
+(define-data-var puzzle-counter uint u0)
+(define-data-var min-reward uint u1000000)
+
+(define-map puzzles
+  uint
+  {
+    creator: principal,
+    puzzle-hash: (buff 32),
+    reward: uint,
+    unlock-height: uint,
+    expiry-height: uint,
+    solved: bool,
+    solver: (optional principal),
+    created-height: uint
+  }
+)
+
+(define-map user-puzzles
+  principal
+  (list 100 uint)
+)
+
+(define-map puzzle-solutions
+  uint
+  (buff 32)
+)
+
+(define-map user-stats
+  principal
+  {
+    puzzles-created: uint,
+    puzzles-solved: uint,
+    total-rewards-earned: uint,
+    total-rewards-spent: uint
+  }
+)
+
+(define-read-only (get-puzzle (puzzle-id uint))
+  (map-get? puzzles puzzle-id)
+)
+
+(define-read-only (get-puzzle-solution (puzzle-id uint))
+  (map-get? puzzle-solutions puzzle-id)
+)
+
+(define-read-only (get-user-puzzles (user principal))
+  (default-to (list) (map-get? user-puzzles user))
+)
+
+(define-read-only (get-user-stats (user principal))
+  (default-to 
+    { puzzles-created: u0, puzzles-solved: u0, total-rewards-earned: u0, total-rewards-spent: u0 }
+    (map-get? user-stats user)
+  )
+)
+
+(define-read-only (get-puzzle-count)
+  (var-get puzzle-counter)
+)
+
+(define-read-only (get-min-reward)
+  (var-get min-reward)
+)
+
+(define-read-only (is-puzzle-active (puzzle-id uint))
+  (match (get-puzzle puzzle-id)
+    puzzle-data (and 
+                  (not (get solved puzzle-data))
+                  (>= stacks-block-height (get unlock-height puzzle-data))
+                  (< stacks-block-height (get expiry-height puzzle-data))
+                )
+    false
+  )
+)
+
+(define-read-only (is-puzzle-expired (puzzle-id uint))
+  (match (get-puzzle puzzle-id)
+    puzzle-data (>= stacks-block-height (get expiry-height puzzle-data))
+    false
+  )
+)
+
+(define-read-only (can-reclaim-puzzle (puzzle-id uint) (caller principal))
+  (match (get-puzzle puzzle-id)
+    puzzle-data (and 
+                  (is-eq (get creator puzzle-data) caller)
+                  (not (get solved puzzle-data))
+                  (>= stacks-block-height (get expiry-height puzzle-data))
+                )
+    false
+  )
+)
+
+(define-private (update-user-stats-created (user principal) (reward uint))
+  (let 
+    (
+      (current-stats (get-user-stats user))
+      (new-stats (merge current-stats {
+        puzzles-created: (+ (get puzzles-created current-stats) u1),
+        total-rewards-spent: (+ (get total-rewards-spent current-stats) reward)
+      }))
+    )
+    (map-set user-stats user new-stats)
+  )
+)
+
+(define-private (update-user-stats-solved (user principal) (reward uint))
+  (let 
+    (
+      (current-stats (get-user-stats user))
+      (new-stats (merge current-stats {
+        puzzles-solved: (+ (get puzzles-solved current-stats) u1),
+        total-rewards-earned: (+ (get total-rewards-earned current-stats) reward)
+      }))
+    )
+    (map-set user-stats user new-stats)
+  )
+)
+
+(define-private (add-puzzle-to-user (user principal) (puzzle-id uint))
+  (let 
+    (
+      (current-puzzles (get-user-puzzles user))
+      (new-puzzles (unwrap-panic (as-max-len? (append current-puzzles puzzle-id) u100)))
+    )
+    (map-set user-puzzles user new-puzzles)
+  )
+)
+
+(define-public (set-min-reward (new-min-reward uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (var-set min-reward new-min-reward)
+    (ok true)
+  )
+)
+
+(define-public (create-puzzle 
+  (puzzle-hash (buff 32)) 
+  (timelock-blocks uint) 
+  (expiry-blocks uint)
+)
+  (let
+    (
+      (puzzle-id (+ (var-get puzzle-counter) u1))
+      (reward (stx-get-balance tx-sender))
+      (unlock-height (+ stacks-block-height timelock-blocks))
+      (expiry-height (+ unlock-height expiry-blocks))
+    )
+    (asserts! (>= reward (var-get min-reward)) err-insufficient-reward)
+    (asserts! (> timelock-blocks u0) err-invalid-timelock)
+    (asserts! (> expiry-blocks u0) err-invalid-timelock)
+    
+    (try! (stx-transfer? reward tx-sender (as-contract tx-sender)))
+    
+    (map-set puzzles puzzle-id {
+      creator: tx-sender,
+      puzzle-hash: puzzle-hash,
+      reward: reward,
+      unlock-height: unlock-height,
+      expiry-height: expiry-height,
+      solved: false,
+      solver: none,
+      created-height: stacks-block-height
+    })
+    
+    (add-puzzle-to-user tx-sender puzzle-id)
+    (update-user-stats-created tx-sender reward)
+    (var-set puzzle-counter puzzle-id)
+    
+    (ok puzzle-id)
+  )
+)
+
+(define-public (solve-puzzle (puzzle-id uint) (solution (buff 32)))
+  (let
+    (
+      (puzzle-data (unwrap! (get-puzzle puzzle-id) err-puzzle-not-found))
+      (expected-hash (get puzzle-hash puzzle-data))
+      (solution-hash (sha256 solution))
+    )
+    (asserts! (not (get solved puzzle-data)) err-puzzle-already-solved)
+    (asserts! (>= stacks-block-height (get unlock-height puzzle-data)) err-puzzle-locked)
+    (asserts! (< stacks-block-height (get expiry-height puzzle-data)) err-puzzle-expired)
+    (asserts! (is-eq solution-hash expected-hash) err-incorrect-solution)
+    
+    (let 
+      (
+        (reward (get reward puzzle-data))
+        (updated-puzzle (merge puzzle-data {
+          solved: true,
+          solver: (some tx-sender)
+        }))
+      )
+      (map-set puzzles puzzle-id updated-puzzle)
+      (map-set puzzle-solutions puzzle-id solution)
+      (update-user-stats-solved tx-sender reward)
+      
+      (try! (as-contract (stx-transfer? reward tx-sender tx-sender)))
+      (ok true)
+    )
+  )
+)
+
+(define-public (reclaim-puzzle (puzzle-id uint))
+  (let
+    (
+      (puzzle-data (unwrap! (get-puzzle puzzle-id) err-puzzle-not-found))
+    )
+    (asserts! (is-eq tx-sender (get creator puzzle-data)) err-unauthorized)
+    (asserts! (not (get solved puzzle-data)) err-puzzle-already-solved)
+    (asserts! (>= stacks-block-height (get expiry-height puzzle-data)) err-puzzle-not-expired)
+    
+    (let 
+      (
+        (reward (get reward puzzle-data))
+        (updated-puzzle (merge puzzle-data {
+          solved: true,
+          solver: none
+        }))
+      )
+      (map-set puzzles puzzle-id updated-puzzle)
+      
+      (try! (as-contract (stx-transfer? reward tx-sender tx-sender)))
+      (ok true)
+    )
+  )
+)
+
+(define-read-only (get-active-puzzles)
+  (let
+    (
+      (total-puzzles (var-get puzzle-counter))
+    )
+    (filter is-puzzle-active (list 
+      u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20
+      u21 u22 u23 u24 u25 u26 u27 u28 u29 u30 u31 u32 u33 u34 u35 u36 u37 u38 u39 u40
+      u41 u42 u43 u44 u45 u46 u47 u48 u49 u50 u51 u52 u53 u54 u55 u56 u57 u58 u59 u60
+      u61 u62 u63 u64 u65 u66 u67 u68 u69 u70 u71 u72 u73 u74 u75 u76 u77 u78 u79 u80
+      u81 u82 u83 u84 u85 u86 u87 u88 u89 u90 u91 u92 u93 u94 u95 u96 u97 u98 u99 u100
+    ))
+  )
+)
+
+(define-read-only (get-puzzle-info (puzzle-id uint))
+  (match (get-puzzle puzzle-id)
+    puzzle-data (some {
+      puzzle-id: puzzle-id,
+      creator: (get creator puzzle-data),
+      reward: (get reward puzzle-data),
+      unlock-height: (get unlock-height puzzle-data),
+      expiry-height: (get expiry-height puzzle-data),
+      solved: (get solved puzzle-data),
+      solver: (get solver puzzle-data),
+      created-height: (get created-height puzzle-data),
+      is-active: (is-puzzle-active puzzle-id),
+      is-expired: (is-puzzle-expired puzzle-id),
+      blocks-until-unlock: (if (< stacks-block-height (get unlock-height puzzle-data)) 
+                            (- (get unlock-height puzzle-data) stacks-block-height) 
+                            u0),
+      blocks-until-expiry: (if (< stacks-block-height (get expiry-height puzzle-data))
+                            (- (get expiry-height puzzle-data) stacks-block-height)
+                            u0)
+    })
+    none
+  )
+)
+
+(define-read-only (verify-solution (puzzle-id uint) (solution (buff 32)))
+  (match (get-puzzle puzzle-id)
+    puzzle-data (is-eq (sha256 solution) (get puzzle-hash puzzle-data))
+    false
+  )
+)
