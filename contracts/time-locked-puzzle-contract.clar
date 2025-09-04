@@ -10,9 +10,15 @@
 (define-constant err-puzzle-expired (err u107))
 (define-constant err-puzzle-not-expired (err u108))
 (define-constant err-invalid-timelock (err u109))
+(define-constant err-hint-not-found (err u110))
+(define-constant err-hint-locked (err u111))
+(define-constant err-hint-already-exists (err u112))
+(define-constant err-insufficient-hint-payment (err u113))
+(define-constant err-max-hints-reached (err u114))
 
 (define-data-var puzzle-counter uint u0)
 (define-data-var min-reward uint u1000000)
+(define-data-var hint-price uint u100000)
 
 (define-map puzzles
   uint
@@ -48,6 +54,26 @@
   }
 )
 
+(define-map puzzle-hints
+  { puzzle-id: uint, hint-id: uint }
+  {
+    encrypted-hint: (string-ascii 256),
+    unlock-height: uint,
+    hint-price: uint,
+    created-height: uint
+  }
+)
+
+(define-map puzzle-hint-count
+  uint
+  uint
+)
+
+(define-map user-hint-purchases
+  { user: principal, puzzle-id: uint, hint-id: uint }
+  uint
+)
+
 (define-read-only (get-puzzle (puzzle-id uint))
   (map-get? puzzles puzzle-id)
 )
@@ -73,6 +99,33 @@
 
 (define-read-only (get-min-reward)
   (var-get min-reward)
+)
+
+(define-read-only (get-hint-price)
+  (var-get hint-price)
+)
+
+(define-read-only (get-puzzle-hint (puzzle-id uint) (hint-id uint))
+  (map-get? puzzle-hints { puzzle-id: puzzle-id, hint-id: hint-id })
+)
+
+(define-read-only (get-puzzle-hint-count (puzzle-id uint))
+  (default-to u0 (map-get? puzzle-hint-count puzzle-id))
+)
+
+(define-read-only (has-purchased-hint (user principal) (puzzle-id uint) (hint-id uint))
+  (is-some (map-get? user-hint-purchases { user: user, puzzle-id: puzzle-id, hint-id: hint-id }))
+)
+
+(define-read-only (is-hint-unlocked (puzzle-id uint) (hint-id uint))
+  (match (get-puzzle-hint puzzle-id hint-id)
+    hint-data (>= stacks-block-height (get unlock-height hint-data))
+    false
+  )
+)
+
+(define-read-only (get-available-hints (puzzle-id uint))
+  (get-puzzle-hint-count puzzle-id)
 )
 
 (define-read-only (is-puzzle-active (puzzle-id uint))
@@ -148,6 +201,14 @@
   )
 )
 
+(define-public (set-hint-price (new-hint-price uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (var-set hint-price new-hint-price)
+    (ok true)
+  )
+)
+
 (define-public (create-puzzle 
   (puzzle-hash (buff 32)) 
   (timelock-blocks uint) 
@@ -180,6 +241,7 @@
     (add-puzzle-to-user tx-sender puzzle-id)
     (update-user-stats-created tx-sender reward)
     (var-set puzzle-counter puzzle-id)
+    (map-set puzzle-hint-count puzzle-id u0)
     
     (ok puzzle-id)
   )
@@ -237,6 +299,77 @@
       (try! (as-contract (stx-transfer? reward tx-sender tx-sender)))
       (ok true)
     )
+  )
+)
+
+(define-public (create-hint 
+  (puzzle-id uint) 
+  (encrypted-hint (string-ascii 256)) 
+  (unlock-delay-blocks uint)
+)
+  (let
+    (
+      (puzzle-data (unwrap! (get-puzzle puzzle-id) err-puzzle-not-found))
+      (current-hint-count (get-puzzle-hint-count puzzle-id))
+      (new-hint-id (+ current-hint-count u1))
+      (puzzle-unlock-height (get unlock-height puzzle-data))
+      (hint-unlock-height (+ puzzle-unlock-height unlock-delay-blocks))
+    )
+    (asserts! (is-eq tx-sender (get creator puzzle-data)) err-unauthorized)
+    (asserts! (not (get solved puzzle-data)) err-puzzle-already-solved)
+    (asserts! (<= new-hint-id u10) err-max-hints-reached)
+    (asserts! (< hint-unlock-height (get expiry-height puzzle-data)) err-invalid-timelock)
+    
+    (map-set puzzle-hints 
+      { puzzle-id: puzzle-id, hint-id: new-hint-id }
+      {
+        encrypted-hint: encrypted-hint,
+        unlock-height: hint-unlock-height,
+        hint-price: (var-get hint-price),
+        created-height: stacks-block-height
+      }
+    )
+    
+    (map-set puzzle-hint-count puzzle-id new-hint-id)
+    (ok new-hint-id)
+  )
+)
+
+(define-public (purchase-hint (puzzle-id uint) (hint-id uint))
+  (let
+    (
+      (hint-data (unwrap! (get-puzzle-hint puzzle-id hint-id) err-hint-not-found))
+      (puzzle-data (unwrap! (get-puzzle puzzle-id) err-puzzle-not-found))
+      (payment-amount (get hint-price hint-data))
+      (puzzle-creator (get creator puzzle-data))
+    )
+    (asserts! (not (get solved puzzle-data)) err-puzzle-already-solved)
+    (asserts! (>= stacks-block-height (get unlock-height hint-data)) err-hint-locked)
+    (asserts! (< stacks-block-height (get expiry-height puzzle-data)) err-puzzle-expired)
+    (asserts! (not (has-purchased-hint tx-sender puzzle-id hint-id)) err-hint-already-exists)
+    (asserts! (>= (stx-get-balance tx-sender) payment-amount) err-insufficient-hint-payment)
+    
+    (try! (stx-transfer? payment-amount tx-sender puzzle-creator))
+    
+    (map-set user-hint-purchases 
+      { user: tx-sender, puzzle-id: puzzle-id, hint-id: hint-id }
+      stacks-block-height
+    )
+    
+    (ok (get encrypted-hint hint-data))
+  )
+)
+
+(define-public (get-purchased-hint (puzzle-id uint) (hint-id uint))
+  (let
+    (
+      (hint-data (unwrap! (get-puzzle-hint puzzle-id hint-id) err-hint-not-found))
+      (puzzle-data (unwrap! (get-puzzle puzzle-id) err-puzzle-not-found))
+    )
+    (asserts! (has-purchased-hint tx-sender puzzle-id hint-id) err-unauthorized)
+    (asserts! (>= stacks-block-height (get unlock-height hint-data)) err-hint-locked)
+    
+    (ok (get encrypted-hint hint-data))
   )
 )
 
