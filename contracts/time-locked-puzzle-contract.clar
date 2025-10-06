@@ -15,10 +15,15 @@
 (define-constant err-hint-already-exists (err u112))
 (define-constant err-insufficient-hint-payment (err u113))
 (define-constant err-max-hints-reached (err u114))
+(define-constant err-leaderboard-full (err u115))
+(define-constant err-season-not-active (err u116))
 
 (define-data-var puzzle-counter uint u0)
 (define-data-var min-reward uint u1000000)
 (define-data-var hint-price uint u100000)
+(define-data-var season-start-height uint u0)
+(define-data-var season-duration uint u4320)
+(define-data-var current-season uint u1)
 
 (define-map puzzles
   uint
@@ -74,6 +79,37 @@
   uint
 )
 
+(define-map global-leaderboard
+  principal
+  {
+    total-score: uint,
+    rank: uint,
+    last-updated: uint
+  }
+)
+
+(define-map season-leaderboard
+  { season: uint, user: principal }
+  {
+    season-score: uint,
+    puzzles-solved: uint,
+    season-rank: uint,
+    fastest-solve: uint
+  }
+)
+
+(define-map user-achievements
+  principal
+  {
+    speed-demon: uint,
+    puzzle-master: uint,
+    first-solver: uint,
+    hint-free-solves: uint
+  }
+)
+
+(define-data-var leaderboard-size uint u0)
+
 (define-read-only (get-puzzle (puzzle-id uint))
   (map-get? puzzles puzzle-id)
 )
@@ -126,6 +162,39 @@
 
 (define-read-only (get-available-hints (puzzle-id uint))
   (get-puzzle-hint-count puzzle-id)
+)
+
+(define-read-only (get-global-rank (user principal))
+  (default-to 
+    { total-score: u0, rank: u0, last-updated: u0 }
+    (map-get? global-leaderboard user)
+  )
+)
+
+(define-read-only (get-season-rank (season uint) (user principal))
+  (default-to 
+    { season-score: u0, puzzles-solved: u0, season-rank: u0, fastest-solve: u0 }
+    (map-get? season-leaderboard { season: season, user: user })
+  )
+)
+
+(define-read-only (get-user-achievements (user principal))
+  (default-to 
+    { speed-demon: u0, puzzle-master: u0, first-solver: u0, hint-free-solves: u0 }
+    (map-get? user-achievements user)
+  )
+)
+
+(define-read-only (get-current-season)
+  (var-get current-season)
+)
+
+(define-read-only (get-season-end-height)
+  (+ (var-get season-start-height) (var-get season-duration))
+)
+
+(define-read-only (is-season-active)
+  (< stacks-block-height (get-season-end-height))
 )
 
 (define-read-only (is-puzzle-active (puzzle-id uint))
@@ -193,6 +262,67 @@
   )
 )
 
+(define-private (calculate-score (reward uint) (solve-speed uint))
+  (let
+    (
+      (base-score (/ reward u1000))
+      (speed-bonus (if (< solve-speed u10) u50 (if (< solve-speed u100) u20 u5)))
+    )
+    (+ base-score speed-bonus)
+  )
+)
+
+(define-private (update-leaderboard (user principal) (score uint))
+  (let
+    (
+      (current-rank (get-global-rank user))
+      (current-score (get total-score current-rank))
+      (new-score (+ current-score score))
+      (new-rank-data {
+        total-score: new-score,
+        rank: u0,
+        last-updated: stacks-block-height
+      })
+    )
+    (map-set global-leaderboard user new-rank-data)
+    (var-set leaderboard-size (+ (var-get leaderboard-size) u1))
+  )
+)
+
+(define-private (update-season-stats (user principal) (score uint) (solve-time uint))
+  (let
+    (
+      (current-season-id (var-get current-season))
+      (current-stats (get-season-rank current-season-id user))
+      (current-fastest (get fastest-solve current-stats))
+      (new-fastest (if (or (is-eq current-fastest u0) (< solve-time current-fastest)) solve-time current-fastest))
+      (new-season-data {
+        season-score: (+ (get season-score current-stats) score),
+        puzzles-solved: (+ (get puzzles-solved current-stats) u1),
+        season-rank: u0,
+        fastest-solve: new-fastest
+      })
+    )
+    (map-set season-leaderboard { season: current-season-id, user: user } new-season-data)
+  )
+)
+
+(define-private (update-achievements (user principal) (solve-time uint) (used-hint bool))
+  (let
+    (
+      (current-achievements (get-user-achievements user))
+      (is-speed-solve (< solve-time u10))
+      (new-achievements {
+        speed-demon: (if is-speed-solve (+ (get speed-demon current-achievements) u1) (get speed-demon current-achievements)),
+        puzzle-master: (+ (get puzzle-master current-achievements) u1),
+        first-solver: (get first-solver current-achievements),
+        hint-free-solves: (if (not used-hint) (+ (get hint-free-solves current-achievements) u1) (get hint-free-solves current-achievements))
+      })
+    )
+    (map-set user-achievements user new-achievements)
+  )
+)
+
 (define-public (set-min-reward (new-min-reward uint))
   (begin
     (asserts! (is-eq tx-sender contract-owner) err-owner-only)
@@ -205,6 +335,24 @@
   (begin
     (asserts! (is-eq tx-sender contract-owner) err-owner-only)
     (var-set hint-price new-hint-price)
+    (ok true)
+  )
+)
+
+(define-public (start-new-season)
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (not (is-season-active)) err-season-not-active)
+    (var-set current-season (+ (var-get current-season) u1))
+    (var-set season-start-height stacks-block-height)
+    (ok (var-get current-season))
+  )
+)
+
+(define-public (set-season-duration (new-duration uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (var-set season-duration new-duration)
     (ok true)
   )
 )
@@ -270,6 +418,17 @@
       (map-set puzzles puzzle-id updated-puzzle)
       (map-set puzzle-solutions puzzle-id solution)
       (update-user-stats-solved tx-sender reward)
+      
+      (let
+        (
+          (solve-time (- stacks-block-height (get created-height puzzle-data)))
+          (puzzle-score (calculate-score reward solve-time))
+          (hint-used (> (get-puzzle-hint-count puzzle-id) u0))
+        )
+        (update-leaderboard tx-sender puzzle-score)
+        (update-season-stats tx-sender puzzle-score solve-time)
+        (update-achievements tx-sender solve-time hint-used)
+      )
       
       (try! (as-contract (stx-transfer? reward tx-sender tx-sender)))
       (ok true)
