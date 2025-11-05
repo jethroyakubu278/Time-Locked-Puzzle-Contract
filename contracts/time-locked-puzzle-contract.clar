@@ -17,6 +17,7 @@
 (define-constant err-max-hints-reached (err u114))
 (define-constant err-leaderboard-full (err u115))
 (define-constant err-season-not-active (err u116))
+(define-constant err-invalid-amount (err u117))
 
 (define-data-var puzzle-counter uint u0)
 (define-data-var min-reward uint u1000000)
@@ -458,6 +459,23 @@
       (try! (as-contract (stx-transfer? reward tx-sender tx-sender)))
       (ok true)
     )
+  )
+)
+
+(define-public (sponsor-puzzle (puzzle-id uint) (amount uint))
+  (let
+    (
+      (puzzle-data (unwrap! (get-puzzle puzzle-id) err-puzzle-not-found))
+      (recipient (as-contract tx-sender))
+      (new-reward (+ (get reward puzzle-data) amount))
+    )
+    (asserts! (not (get solved puzzle-data)) err-puzzle-already-solved)
+    (asserts! (< stacks-block-height (get expiry-height puzzle-data)) err-puzzle-expired)
+    (asserts! (> amount u0) err-invalid-amount)
+    (asserts! (>= (stx-get-balance tx-sender) amount) err-insufficient-reward)
+    (try! (stx-transfer? amount tx-sender recipient))
+    (map-set puzzles puzzle-id (merge puzzle-data { reward: new-reward }))
+    (ok new-reward)
   )
 )
 
