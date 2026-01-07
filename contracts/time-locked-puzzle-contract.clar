@@ -18,6 +18,7 @@
 (define-constant err-leaderboard-full (err u115))
 (define-constant err-season-not-active (err u116))
 (define-constant err-invalid-amount (err u117))
+(define-constant err-cancel-window-closed (err u118))
 
 (define-data-var puzzle-counter uint u0)
 (define-data-var min-reward uint u1000000)
@@ -456,6 +457,29 @@
       )
       (map-set puzzles puzzle-id updated-puzzle)
       
+      (try! (as-contract (stx-transfer? reward tx-sender tx-sender)))
+      (ok true)
+    )
+  )
+)
+
+(define-public (cancel-puzzle (puzzle-id uint))
+  (let
+    (
+      (puzzle-data (unwrap! (get-puzzle puzzle-id) err-puzzle-not-found))
+    )
+    (asserts! (is-eq tx-sender (get creator puzzle-data)) err-unauthorized)
+    (asserts! (not (get solved puzzle-data)) err-puzzle-already-solved)
+    (asserts! (< stacks-block-height (get unlock-height puzzle-data)) err-cancel-window-closed)
+    (let 
+      (
+        (reward (get reward puzzle-data))
+        (updated-puzzle (merge puzzle-data {
+          solved: true,
+          solver: none
+        }))
+      )
+      (map-set puzzles puzzle-id updated-puzzle)
       (try! (as-contract (stx-transfer? reward tx-sender tx-sender)))
       (ok true)
     )
