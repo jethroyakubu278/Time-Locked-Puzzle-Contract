@@ -19,6 +19,9 @@
 (define-constant err-season-not-active (err u116))
 (define-constant err-invalid-amount (err u117))
 (define-constant err-cancel-window-closed (err u118))
+(define-constant err-no-sponsorship (err u119))
+(define-constant err-exceeds-contribution (err u120))
+(define-constant err-withdraw-window-closed (err u121))
 
 (define-data-var puzzle-counter uint u0)
 (define-data-var min-reward uint u1000000)
@@ -78,6 +81,11 @@
 
 (define-map user-hint-purchases
   { user: principal, puzzle-id: uint, hint-id: uint }
+  uint
+)
+
+(define-map puzzle-sponsors
+  { puzzle-id: uint, sponsor: principal }
   uint
 )
 
@@ -141,6 +149,10 @@
 
 (define-read-only (get-hint-price)
   (var-get hint-price)
+)
+
+(define-read-only (get-sponsor-contribution (puzzle-id uint) (sponsor principal))
+  (default-to u0 (map-get? puzzle-sponsors { puzzle-id: puzzle-id, sponsor: sponsor }))
 )
 
 (define-read-only (get-puzzle-hint (puzzle-id uint) (hint-id uint))
@@ -492,6 +504,8 @@
       (puzzle-data (unwrap! (get-puzzle puzzle-id) err-puzzle-not-found))
       (recipient (as-contract tx-sender))
       (new-reward (+ (get reward puzzle-data) amount))
+      (current-contribution (default-to u0 (map-get? puzzle-sponsors { puzzle-id: puzzle-id, sponsor: tx-sender })))
+      (updated-contribution (+ current-contribution amount))
     )
     (asserts! (not (get solved puzzle-data)) err-puzzle-already-solved)
     (asserts! (< stacks-block-height (get expiry-height puzzle-data)) err-puzzle-expired)
@@ -499,10 +513,30 @@
     (asserts! (>= (stx-get-balance tx-sender) amount) err-insufficient-reward)
     (try! (stx-transfer? amount tx-sender recipient))
     (map-set puzzles puzzle-id (merge puzzle-data { reward: new-reward }))
+    (map-set puzzle-sponsors { puzzle-id: puzzle-id, sponsor: tx-sender } updated-contribution)
     (ok new-reward)
   )
 )
 
+(define-public (withdraw-sponsorship (puzzle-id uint) (amount uint))
+  (let
+    (
+      (puzzle-data (unwrap! (get-puzzle puzzle-id) err-puzzle-not-found))
+      (current (default-to u0 (map-get? puzzle-sponsors { puzzle-id: puzzle-id, sponsor: tx-sender })))
+      (new-reward (- (get reward puzzle-data) amount))
+      (new-contribution (- current amount))
+    )
+    (asserts! (not (get solved puzzle-data)) err-puzzle-already-solved)
+    (asserts! (< stacks-block-height (get unlock-height puzzle-data)) err-withdraw-window-closed)
+    (asserts! (> amount u0) err-invalid-amount)
+    (asserts! (> current u0) err-no-sponsorship)
+    (asserts! (>= current amount) err-exceeds-contribution)
+    (try! (as-contract (stx-transfer? amount tx-sender tx-sender)))
+    (map-set puzzles puzzle-id (merge puzzle-data { reward: new-reward }))
+    (map-set puzzle-sponsors { puzzle-id: puzzle-id, sponsor: tx-sender } new-contribution)
+    (ok new-reward)
+  )
+)
 (define-public (create-hint 
   (puzzle-id uint) 
   (encrypted-hint (string-ascii 256)) 
